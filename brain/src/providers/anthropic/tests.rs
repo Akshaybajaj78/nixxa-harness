@@ -258,12 +258,19 @@ async fn an_oauth_token_is_a_bearer_with_claude_codes_beta_and_no_api_key() {
     let sent = fixtures.sent();
     assert_eq!(sent[0].key, None, "an OAuth token is not an API key");
     assert_eq!(sent[0].authorization.as_deref(), Some("Bearer sk-ant-oat-oauth-access"));
-    assert!(sent[0].beta.as_deref().is_some_and(|beta| beta.contains("oauth-2025-04-20")), "{:?}", sent[0].beta);
+    assert_eq!(sent[0].url, "https://api.anthropic.com/v1/messages?beta=true", "the sign-in beta route");
+    assert_eq!(sent[0].version.as_deref(), Some("2023-06-01"), "Claude Code's version, not the key API's");
+    let beta = sent[0].beta.as_deref().unwrap_or_default();
+    assert!(beta.contains("oauth-2025-04-20") && beta.contains("claude-code-20250219"), "{beta}");
     assert!(
-        sent[0].user_agent.as_deref().is_some_and(|agent| agent.starts_with("claude-code/")),
+        sent[0].user_agent.as_deref().is_some_and(|agent| agent.starts_with("claude-cli/")),
         "{:?}",
         sent[0].user_agent
     );
+    let body = sent[0].body.as_ref().expect("a body");
+    let system = body["system"].as_array().expect("system blocks");
+    assert_eq!(system[0]["text"], "You are Claude Code, Anthropic's official CLI for Claude.");
+    assert!(system[1]["text"].as_str().unwrap_or_default().contains("You are Nixxa."), "{system:?}");
 }
 
 #[tokio::test]

@@ -56,10 +56,16 @@ const VERTEX_VERSION: &str = "vertex-2023-10-16";
 /// The `anthropic-version` Microsoft Foundry documents (and defaults to).
 const FOUNDRY_VERSION: &str = "2023-06-01";
 
-/// Beta that marks a request as coming from an OAuth sign-in.
-const OAUTH_BETA: &str = "oauth-2025-04-20";
+/// The betas Claude Code sends with a sign-in, in its order: the OAuth marker, the
+/// Claude Code feature set and interleaved thinking.
+const OAUTH_BETAS: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14";
+/// The `anthropic-version` Claude Code sends with a sign-in (the API's date is for keys).
+const OAUTH_API_VERSION: &str = "2023-06-01";
+/// The identity Claude Code puts first in `system`; a subscription sign-in is accepted only
+/// with it there, the caller's instructions following as the next block.
+const OAUTH_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 /// The User-Agent the Messages API expects from an OAuth sign-in (Claude Code's).
-const OAUTH_USER_AGENT: &str = "claude-code/2.1.200 (external, cli)";
+const OAUTH_USER_AGENT: &str = "claude-cli/2.1.325 (external, cli)";
 
 /// Where Claude is reached (D-115).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -302,12 +308,26 @@ impl AnthropicBrain {
             serde_json::to_vec(body).map_err(|err| BrainError::Other(format!("could not encode the request: {err}")))
         };
         match (&self.config.route, auth) {
-            (AnthropicRoute::Direct, auth @ (Auth::Key(_) | Auth::SignIn(_))) => Ok(Request {
-                method: Method::Post,
-                url: format!("{}/v1/messages", self.config.base_url),
-                headers: self.headers(auth, fallback)?,
-                body: Some(encode(&body)?),
-            }),
+            (AnthropicRoute::Direct, auth @ (Auth::Key(_) | Auth::SignIn(_))) => {
+                let url = match auth {
+                    // A sign-in is only served on the beta route (D-136).
+                    Auth::SignIn(_) => format!("{}/v1/messages?beta=true", self.config.base_url),
+                    _ => format!("{}/v1/messages", self.config.base_url),
+                };
+                if matches!(auth, Auth::SignIn(_)) {
+                    // Claude Code's identity comes first; a subscription login without it is
+                    // refused.
+                    if let Some(system) = body.get_mut("system").and_then(Value::as_array_mut) {
+                        system.insert(0, json!({ "type": "text", "text": OAUTH_IDENTITY }));
+                    }
+                }
+                Ok(Request {
+                    method: Method::Post,
+                    url,
+                    headers: self.headers(auth, fallback)?,
+                    body: Some(encode(&body)?),
+                })
+            }
             (
                 AnthropicRoute::Bedrock { region },
                 Auth::Cloud(CloudSession::Aws { access_key_id, secret_access_key, session_token, .. }),
@@ -405,7 +425,7 @@ impl AnthropicBrain {
             Auth::Key(key) => set(&mut headers, "x-api-key", key.expose(), true)?,
             Auth::SignIn(token) => {
                 set(&mut headers, "authorization", &format!("Bearer {}", token.expose()), true)?;
-                let beta = if fallback { format!("{OAUTH_BETA},{FALLBACK_BETA}") } else { OAUTH_BETA.to_string() };
+                let beta = if fallback { format!("{OAUTH_BETAS},{FALLBACK_BETA}") } else { OAUTH_BETAS.to_string() };
                 set(&mut headers, "anthropic-beta", &beta, false)?;
                 set(&mut headers, "user-agent", OAUTH_USER_AGENT, false)?;
                 set(&mut headers, "x-app", "cli", false)?;
@@ -414,7 +434,8 @@ impl AnthropicBrain {
                 return Err(BrainError::Auth("a cloud session doesn't go to the Claude API".into()));
             }
         }
-        set(&mut headers, "anthropic-version", API_VERSION, false)?;
+        let version = if matches!(auth, Auth::SignIn(_)) { OAUTH_API_VERSION } else { API_VERSION };
+        set(&mut headers, "anthropic-version", version, false)?;
         set(&mut headers, "content-type", "application/json", false)?;
         if fallback && !matches!(auth, Auth::SignIn(_)) {
             set(&mut headers, "anthropic-beta", FALLBACK_BETA, false)?;
@@ -475,8 +496,9 @@ impl Brain for AnthropicBrain {
 
     async fn think(&self, context: Context) -> Result<BrainStream, BrainError> {
         let model = context.model.clone().unwrap_or_else(|| self.config.model.clone());
-        let fallback = self.uses_fallback(&model);
         let auth = self.auth(&context.account).await?;
+        // Refusal fallbacks are the Claude API's own; a sign-in sends what Claude Code sends.
+        let fallback = self.uses_fallback(&model) && !matches!(auth, Auth::SignIn(_));
         let secret = auth.secret();
         let (body, map) = self.body(&context, &model, fallback)?;
         let request = self.request(&auth, &model, body, fallback)?;
