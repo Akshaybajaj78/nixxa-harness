@@ -39,6 +39,8 @@ struct Sent {
     method: Method,
     url: String,
     key: Option<String>,
+    authorization: Option<String>,
+    user_agent: Option<String>,
     version: Option<String>,
     beta: Option<String>,
     body: Option<Value>,
@@ -69,6 +71,8 @@ impl Transport for Fixtures {
             method: request.method,
             url: request.url.clone(),
             key: header("x-api-key"),
+            authorization: header("authorization"),
+            user_agent: header("user-agent"),
             version: header("anthropic-version"),
             beta: header("anthropic-beta"),
             body: request.body.as_deref().map(|b| serde_json::from_slice(b).unwrap()),
@@ -237,6 +241,28 @@ async fn plain_text_streams_deltas_then_the_final_intents() {
                 usage: nixxa_contracts::Usage { input_tokens: 20, output_tokens: 12, cost_micro_usd: Some(160) }
             },
         ]
+    );
+}
+
+#[tokio::test]
+async fn an_oauth_token_is_a_bearer_with_claude_codes_beta_and_no_api_key() {
+    let fixtures = Fixtures::with(vec![sse("text.sse")]);
+    let credential = Credential::BearerToken {
+        token: Secret::new("sk-ant-oat-oauth-access"),
+        expires_at: Some(Timestamp(u64::MAX)),
+        refresh: None,
+    };
+    let brain =
+        AnthropicBrain::with_transport(Arc::new(OneKey(credential)), AnthropicConfig::default(), fixtures.clone());
+    ok(collect(&brain, hello()).await);
+    let sent = fixtures.sent();
+    assert_eq!(sent[0].key, None, "an OAuth token is not an API key");
+    assert_eq!(sent[0].authorization.as_deref(), Some("Bearer sk-ant-oat-oauth-access"));
+    assert!(sent[0].beta.as_deref().is_some_and(|beta| beta.contains("oauth-2025-04-20")), "{:?}", sent[0].beta);
+    assert!(
+        sent[0].user_agent.as_deref().is_some_and(|agent| agent.starts_with("claude-code/")),
+        "{:?}",
+        sent[0].user_agent
     );
 }
 

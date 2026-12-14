@@ -56,6 +56,11 @@ const VERTEX_VERSION: &str = "vertex-2023-10-16";
 /// The `anthropic-version` Microsoft Foundry documents (and defaults to).
 const FOUNDRY_VERSION: &str = "2023-06-01";
 
+/// Beta that marks a request as coming from an OAuth sign-in.
+const OAUTH_BETA: &str = "oauth-2025-04-20";
+/// The User-Agent the Messages API expects from an OAuth sign-in (Claude Code's).
+const OAUTH_USER_AGENT: &str = "claude-code/2.1.200 (external, cli)";
+
 /// Where Claude is reached (D-115).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AnthropicRoute {
@@ -86,6 +91,8 @@ pub enum AnthropicRoute {
 /// How a request is authorised.
 enum Auth {
     Key(Secret),
+    /// An OAuth access token from a sign-in (D-136), sent as a Bearer token.
+    SignIn(Secret),
     Cloud(CloudSession),
 }
 
@@ -93,7 +100,7 @@ impl Auth {
     /// What to scrub from text that came back.
     fn secret(&self) -> String {
         match self {
-            Self::Key(key) => key.expose().to_string(),
+            Self::Key(key) | Self::SignIn(key) => key.expose().to_string(),
             Self::Cloud(session) => cloud::travelling_secret(session),
         }
     }
@@ -242,8 +249,8 @@ impl AnthropicBrain {
     /// all checked, for the price of a few tokens.
     pub async fn verify(&self, account: &AccountRef) -> Result<(), BrainError> {
         if self.config.route == AnthropicRoute::Direct {
-            let key = self.key(account).await?;
-            return self.verify_key(&key).await;
+            let auth = self.auth(account).await?;
+            return self.verify_auth(&auth).await;
         }
         let auth = Auth::Cloud(cloud::session(&*self.credentials, account).await?);
         let body = json!({
@@ -264,23 +271,27 @@ impl AnthropicBrain {
     /// Like [`AnthropicBrain::verify`], for a key that isn't stored yet (first-run setup checks a
     /// pasted key before saving it).
     pub async fn verify_key(&self, key: &Secret) -> Result<(), BrainError> {
+        self.verify_auth(&Auth::Key(key.clone())).await
+    }
+
+    async fn verify_auth(&self, auth: &Auth) -> Result<(), BrainError> {
         let url = format!("{}/v1/models/{}", self.config.base_url, self.config.model);
-        let headers = self.headers(key, false)?;
+        let headers = self.headers(auth, false)?;
         let response = self
             .transport
             .send(Request { method: Method::Get, url, headers, body: None })
             .await
-            .map_err(|err| BrainError::Network(scrub(&err, key.expose())))?;
+            .map_err(|err| BrainError::Network(scrub(&err, &auth.secret())))?;
         if response.status == 200 {
             return Ok(());
         }
-        Err(error_response(response, key.expose()).await)
+        Err(error_response(response, &auth.secret()).await)
     }
 
     /// How `account` authorises this route's requests.
     async fn auth(&self, account: &AccountRef) -> Result<Auth, BrainError> {
         match self.config.route {
-            AnthropicRoute::Direct => self.key(account).await.map(Auth::Key),
+            AnthropicRoute::Direct => self.direct(account).await,
             _ => cloud::session(&*self.credentials, account).await.map(Auth::Cloud),
         }
     }
@@ -291,10 +302,10 @@ impl AnthropicBrain {
             serde_json::to_vec(body).map_err(|err| BrainError::Other(format!("could not encode the request: {err}")))
         };
         match (&self.config.route, auth) {
-            (AnthropicRoute::Direct, Auth::Key(key)) => Ok(Request {
+            (AnthropicRoute::Direct, auth @ (Auth::Key(_) | Auth::SignIn(_))) => Ok(Request {
                 method: Method::Post,
                 url: format!("{}/v1/messages", self.config.base_url),
-                headers: self.headers(key, fallback)?,
+                headers: self.headers(auth, fallback)?,
                 body: Some(encode(&body)?),
             }),
             (
@@ -365,14 +376,17 @@ impl AnthropicBrain {
         }
     }
 
-    async fn key(&self, account: &AccountRef) -> Result<Secret, BrainError> {
+    /// The account's key or OAuth token, for the Claude API.
+    async fn direct(&self, account: &AccountRef) -> Result<Auth, BrainError> {
         if account.provider != ProviderId::new(request::PROVIDER) {
             return Err(BrainError::Auth(format!("`{account}` is not an Anthropic account")));
         }
         match self.credentials.get(account).await {
-            Ok(Credential::ApiKey(key)) => Ok(key),
+            Ok(Credential::ApiKey(key)) => Ok(Auth::Key(key)),
+            // A sign-in (D-136): a Claude subscription's access token, renewed by accounts.
+            Ok(Credential::BearerToken { token, .. }) => Ok(Auth::SignIn(token)),
             Ok(other) => Err(BrainError::Auth(format!(
-                "`{account}` uses {:?} sign-in, which the Anthropic brain doesn't support yet",
+                "`{account}` uses {:?} sign-in, which the Anthropic brain doesn't support",
                 other.method()
             ))),
             Err(
@@ -382,15 +396,27 @@ impl AnthropicBrain {
         }
     }
 
-    fn headers(&self, key: &Secret, fallback: bool) -> Result<HeaderMap, BrainError> {
+    fn headers(&self, auth: &Auth, fallback: bool) -> Result<HeaderMap, BrainError> {
         let mut headers = HeaderMap::new();
         let set = |headers: &mut HeaderMap, name, value: &str, sensitive| {
             header(headers, name, value, sensitive).map_err(BrainError::Auth)
         };
-        set(&mut headers, "x-api-key", key.expose(), true)?;
+        match auth {
+            Auth::Key(key) => set(&mut headers, "x-api-key", key.expose(), true)?,
+            Auth::SignIn(token) => {
+                set(&mut headers, "authorization", &format!("Bearer {}", token.expose()), true)?;
+                let beta = if fallback { format!("{OAUTH_BETA},{FALLBACK_BETA}") } else { OAUTH_BETA.to_string() };
+                set(&mut headers, "anthropic-beta", &beta, false)?;
+                set(&mut headers, "user-agent", OAUTH_USER_AGENT, false)?;
+                set(&mut headers, "x-app", "cli", false)?;
+            }
+            Auth::Cloud(_) => {
+                return Err(BrainError::Auth("a cloud session doesn't go to the Claude API".into()));
+            }
+        }
         set(&mut headers, "anthropic-version", API_VERSION, false)?;
         set(&mut headers, "content-type", "application/json", false)?;
-        if fallback {
+        if fallback && !matches!(auth, Auth::SignIn(_)) {
             set(&mut headers, "anthropic-beta", FALLBACK_BETA, false)?;
         }
         Ok(headers)
