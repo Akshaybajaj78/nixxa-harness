@@ -226,10 +226,13 @@ pub(crate) enum Effect {
         url: String,
         model: String,
     },
-    /// Start an OpenRouter sign-in (the user confirmed the privacy notice).
-    StartSignIn,
-    /// Stop the OpenRouter sign-in, and forget its key if it already arrived.
+    /// Start a sign-in: OpenRouter's browser flow, or Anthropic's code-paste one.
+    StartSignIn(crate::setup::SignInKind),
+    /// Stop the sign-in, and forget its key or code if it already arrived.
     CancelSignIn,
+    /// The code Anthropic's callback page showed, for the sign-in waiting for it (a
+    /// [`Secret`]: it is single-use, but it authorizes the exchange).
+    FinishSignIn(Secret),
     /// Check the signed-in OpenRouter key and this model, then store the account.
     SaveOpenRouter {
         model: String,
@@ -518,11 +521,18 @@ impl App {
                 match info.method {
                     AuthMethod::SignIn => {
                         let hint = info.hint.as_ref().map(|h| format!(" (…{h})")).unwrap_or_default();
-                        self.note(format!(
-                            "Signed in: the OpenRouter key{hint} is saved for {} in the OS keychain. \
-                             Nixxa can't revoke it for you; to revoke it, delete it at {KEYS_PAGE}.",
-                            info.account
-                        ));
+                        if info.account.provider.as_str() == crate::wiring::OPENROUTER {
+                            self.note(format!(
+                                "Signed in: the OpenRouter key{hint} is saved for {} in the OS keychain. \
+                                 Nixxa can't revoke it for you; to revoke it, delete it at {KEYS_PAGE}.",
+                                info.account
+                            ));
+                        } else {
+                            self.note(format!(
+                                "Signed in{hint} for {}: the token is saved in the OS keychain and renewed there.",
+                                info.account
+                            ));
+                        }
                     }
                     AuthMethod::Local => {
                         let url = info.hint.as_deref().unwrap_or("the local server");

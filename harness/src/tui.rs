@@ -29,8 +29,11 @@ use crate::workplace::{self, Workplace};
 use crate::{browser, logging, paths, policy, ui};
 use nixxa_accounts::StorageStatus;
 use nixxa_accounts::methods::SignInError;
+use nixxa_accounts::methods::anthropic::{self, AnthropicSignIn, AnthropicSignInConfig};
 use nixxa_accounts::methods::openrouter::{OpenRouterConfig, OpenRouterSignIn};
 use nixxa_contracts::{Credential, Secret};
+
+use crate::setup::SignInKind;
 
 /// How long quitting waits for the controller to end the session.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
@@ -430,6 +433,8 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
     // The running OpenRouter sign-in, and the key it produced until a model is chosen.
     let mut sign_in: Option<JoinHandle<()>> = None;
     let mut signed_in_key: Option<Secret> = None;
+    // Anthropic's code-paste sign-in, waiting for the code the user pastes.
+    let mut anthropic_sign_in: Option<anthropic::Pending> = None;
     if settings.fake {
         tracing::info!(brain = "scripted", "using the fake brain");
         waiting = Some(wiring::scripted());
@@ -593,6 +598,29 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                                 tokio::spawn(async move {
                                     let result = found.list_openrouter_models(&key).await;
                                     let _ = ui_tx.send(UiEvent::ModelsListed(result));
+                                });
+                            }
+                            continue;
+                        }
+                        UiEvent::AnthropicSignedIn(Err(why)) => {
+                            sign_in = None;
+                            tracing::warn!("Anthropic sign-in failed");
+                            if let Some(setup) = app.setup.as_mut() {
+                                setup.failed(why);
+                            }
+                            continue;
+                        }
+                        UiEvent::AnthropicSignedIn(Ok(credential)) => {
+                            sign_in = None;
+                            tracing::info!("Anthropic sign-in finished");
+                            if let Some(setup) = app.setup.as_mut() {
+                                setup.signed_in();
+                            }
+                            if let Some(found) = models.clone() {
+                                let (ui_tx, credential) = (ui_tx.clone(), credential.clone());
+                                tokio::spawn(async move {
+                                    let result = found.save_anthropic_sign_in(credential).await;
+                                    let _ = ui_tx.send(UiEvent::AccountSaved(result));
                                 });
                             }
                             continue;
@@ -785,40 +813,79 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         });
                     }
                 }
-                Effect::StartSignIn => {
+                Effect::StartSignIn(kind) => {
                     if let Some(old) = sign_in.take() {
                         old.abort();
                     }
+                    anthropic_sign_in = None;
                     signed_in_key = None;
-                    tracing::info!("OpenRouter sign-in started");
-                    let ui_tx = ui_tx.clone();
-                    sign_in = Some(tokio::spawn(async move {
-                        let started = match OpenRouterSignIn::new(OpenRouterConfig::default()) {
-                            Ok(flow) => flow.start().await,
-                            Err(err) => Err(err),
-                        };
-                        let pending = match started {
-                            Ok((url, pending)) => {
-                                let _ = ui_tx.send(UiEvent::SignInStarted(Ok(url)));
-                                pending
+                    match kind {
+                        SignInKind::OpenRouter => {
+                            tracing::info!("OpenRouter sign-in started");
+                            let ui_tx = ui_tx.clone();
+                            sign_in = Some(tokio::spawn(async move {
+                                let started = match OpenRouterSignIn::new(OpenRouterConfig::default()) {
+                                    Ok(flow) => flow.start().await,
+                                    Err(err) => Err(err),
+                                };
+                                let pending = match started {
+                                    Ok((url, pending)) => {
+                                        let _ = ui_tx.send(UiEvent::SignInStarted(Ok(url)));
+                                        pending
+                                    }
+                                    Err(err) => {
+                                        let _ = ui_tx.send(UiEvent::SignInStarted(Err(sign_in_words(&err))));
+                                        return;
+                                    }
+                                };
+                                let result = match pending.finish().await {
+                                    Ok(Credential::BearerToken { token, .. }) => Ok(token),
+                                    Ok(_) => Err("OpenRouter answered with an unexpected credential.".to_string()),
+                                    Err(err) => Err(sign_in_words(&err)),
+                                };
+                                let _ = ui_tx.send(UiEvent::SignedIn(result));
+                            }));
+                        }
+                        SignInKind::Anthropic(mode) => {
+                            tracing::info!("Anthropic sign-in started");
+                            match AnthropicSignIn::new(AnthropicSignInConfig::default())
+                                .and_then(|flow| flow.start(mode))
+                            {
+                                Ok((url, pending)) => {
+                                    anthropic_sign_in = Some(pending);
+                                    let _ = ui_tx.send(UiEvent::SignInStarted(Ok(url)));
+                                }
+                                Err(err) => {
+                                    let _ = ui_tx.send(UiEvent::SignInStarted(Err(sign_in_words(&err))));
+                                }
                             }
-                            Err(err) => {
-                                let _ = ui_tx.send(UiEvent::SignInStarted(Err(sign_in_words(&err))));
-                                return;
-                            }
-                        };
-                        let result = match pending.finish().await {
-                            Ok(Credential::BearerToken { token, .. }) => Ok(token),
-                            Ok(_) => Err("OpenRouter answered with an unexpected credential.".to_string()),
-                            Err(err) => Err(sign_in_words(&err)),
-                        };
-                        let _ = ui_tx.send(UiEvent::SignedIn(result));
-                    }));
+                        }
+                    }
                 }
+                Effect::FinishSignIn(code) => match anthropic_sign_in.take() {
+                    Some(pending) => {
+                        if let Some(old) = sign_in.take() {
+                            old.abort();
+                        }
+                        let ui_tx = ui_tx.clone();
+                        sign_in = Some(tokio::spawn(async move {
+                            let result = pending.finish(code.expose()).await.map_err(|err| sign_in_words(&err));
+                            let _ = ui_tx.send(UiEvent::AnthropicSignedIn(result));
+                        }));
+                    }
+                    None => {
+                        if let Some(setup) = app.setup.as_mut() {
+                            setup.failed("The sign-in expired; start it again.");
+                        }
+                    }
+                },
                 Effect::CancelSignIn => {
                     if let Some(task) = sign_in.take() {
                         task.abort();
                         tracing::info!("OpenRouter sign-in cancelled");
+                    }
+                    if anthropic_sign_in.take().is_some() {
+                        tracing::info!("Anthropic sign-in cancelled");
                     }
                     signed_in_key = None;
                 }
@@ -1216,7 +1283,7 @@ fn receive(app: &mut App, event: UiEvent) -> Vec<Effect> {
         }
         UiEvent::Protected { result, restarted } => app.protected(result, restarted),
         // Handled in the loop, which holds the sign-in state.
-        UiEvent::SignInStarted(_) | UiEvent::SignedIn(_) => {}
+        UiEvent::SignInStarted(_) | UiEvent::SignedIn(_) | UiEvent::AnthropicSignedIn(_) => {}
     }
     Vec::new()
 }

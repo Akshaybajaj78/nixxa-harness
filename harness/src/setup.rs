@@ -9,6 +9,7 @@
 //! [`Setup::models_listed`] and [`Setup::failed`].
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use nixxa_accounts::methods::anthropic;
 use nixxa_brain::ModelInfo;
 use nixxa_contracts::Secret;
 use zeroize::Zeroizing;
@@ -22,12 +23,13 @@ pub(crate) const LM_STUDIO_URL: &str = "http://localhost:1234/v1";
 /// Where Ollama serves by default.
 pub(crate) const OLLAMA_URL: &str = "http://localhost:11434/v1";
 
-/// The choices on the first step, in order. The key providers after the first three are
+/// The choices on the first step, in order. The key providers after the first four are
 /// [`KEY_PROVIDERS`], in that order; then the clouds, [`CLOUDS`].
-pub(crate) const CHOICES: [&str; 11] = [
+pub(crate) const CHOICES: [&str; 12] = [
     "Anthropic API key",
     "Local model",
     "Sign in with OpenRouter",
+    "Sign in with Anthropic",
     "Google Gemini API key",
     "OpenAI API key",
     "Mistral API key",
@@ -39,7 +41,7 @@ pub(crate) const CHOICES: [&str; 11] = [
 ];
 
 /// The first choice that is one of [`KEY_PROVIDERS`].
-const FIRST_KEY_CHOICE: usize = 3;
+const FIRST_KEY_CHOICE: usize = 4;
 /// The first choice that is one of [`CLOUDS`].
 const FIRST_CLOUD_CHOICE: usize = FIRST_KEY_CHOICE + KEY_PROVIDERS.len();
 
@@ -159,21 +161,53 @@ impl ModelPicker {
     }
 }
 
-/// Waiting for the browser to come back from OpenRouter.
+/// Which sign-in the setup screen runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignInKind {
+    OpenRouter,
+    Anthropic(anthropic::Mode),
+}
+
+/// Waiting for a sign-in: the browser, or the code Anthropic shows.
 pub(crate) struct SignInWait {
+    pub(crate) kind: SignInKind,
     /// The page to open; `None` until the listener is up.
     pub(crate) url: Option<String>,
     /// Whether the browser was opened for the user.
     pub(crate) browser_opened: bool,
-    /// `Checking` while waiting for the browser or loading models.
+    /// `Checking` while waiting for the browser or exchanging the code.
     pub(crate) state: SetupState,
-    /// Signed in; the models are loading.
+    /// Signed in; the models are loading (OpenRouter) or the account is being saved (Anthropic).
     pub(crate) signed_in: bool,
+    /// The code pasted from Anthropic's callback page.
+    pub(crate) code: Zeroizing<String>,
 }
 
 impl SignInWait {
-    fn new() -> Self {
-        Self { url: None, browser_opened: false, state: SetupState::Checking, signed_in: false }
+    fn new(kind: SignInKind) -> Self {
+        Self {
+            kind,
+            url: None,
+            browser_opened: false,
+            // Anthropic's code is typed by the user: the screen is ready for it at once.
+            // OpenRouter's listener is still starting until the page is up.
+            state: match kind {
+                SignInKind::Anthropic(_) => SetupState::Editing,
+                SignInKind::OpenRouter => SetupState::Checking,
+            },
+            signed_in: false,
+            code: Zeroizing::new(String::new()),
+        }
+    }
+
+    /// The code as shown: bullets only.
+    pub(crate) fn masked(&self) -> String {
+        "•".repeat(self.code.chars().count().min(128))
+    }
+
+    /// Whether the code is typed here (Anthropic), rather than a browser redirect finishing it.
+    pub(crate) fn pastes_code(&self) -> bool {
+        matches!(self.kind, SignInKind::Anthropic(_))
     }
 }
 
@@ -244,6 +278,10 @@ pub(crate) enum Step {
     Pick(ModelPicker),
     /// OpenRouter's privacy notice, confirmed before sign-in.
     OpenRouterNotice,
+    /// Which Anthropic sign-in: a Claude subscription or a Console API key.
+    AnthropicChoice {
+        selected: usize,
+    },
     SigningIn(SignInWait),
     /// A cloud's profile, where it points, and the model (D-114).
     Cloud(CloudForm),
@@ -328,7 +366,7 @@ impl Setup {
             Step::Key(form) => Some(&form.state),
             Step::LocalUrl(form) => Some(&form.state),
             Step::Pick(picker) => Some(&picker.state),
-            Step::OpenRouterNotice => None,
+            Step::OpenRouterNotice | Step::AnthropicChoice { .. } => None,
             Step::SigningIn(wait) => Some(&wait.state),
             Step::Cloud(form) => Some(&form.state),
         }
@@ -353,7 +391,7 @@ impl Setup {
             Step::Key(form) => form.state = failed,
             Step::LocalUrl(form) => form.state = failed,
             Step::Pick(picker) => picker.state = failed,
-            Step::OpenRouterNotice => {}
+            Step::OpenRouterNotice | Step::AnthropicChoice { .. } => {}
             Step::SigningIn(wait) => wait.state = failed,
             Step::Cloud(form) => form.state = failed,
         }
@@ -461,7 +499,15 @@ impl Setup {
                 form.state = SetupState::Editing;
             }
             Step::Cloud(form) => form.paste(text),
-            Step::Choose { .. } | Step::Vault(_) | Step::OpenRouterNotice | Step::SigningIn(_) => {}
+            Step::SigningIn(wait) if wait.pastes_code() && !wait.signed_in => {
+                wait.code.extend(text.chars().filter(|c| !c.is_control()));
+                wait.state = SetupState::Editing;
+            }
+            Step::Choose { .. }
+            | Step::Vault(_)
+            | Step::OpenRouterNotice
+            | Step::AnthropicChoice { .. }
+            | Step::SigningIn(_) => {}
         }
     }
 
@@ -643,15 +689,58 @@ impl Setup {
             },
             Step::OpenRouterNotice => {
                 if matches!(key.code, KeyCode::Enter | KeyCode::Char('y' | 'Y')) {
-                    self.step = Step::SigningIn(SignInWait::new());
-                    return Outcome::effect(Effect::StartSignIn);
+                    self.step = Step::SigningIn(SignInWait::new(SignInKind::OpenRouter));
+                    return Outcome::effect(Effect::StartSignIn(SignInKind::OpenRouter));
                 }
             }
+            Step::AnthropicChoice { selected } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *selected = (*selected + 1).min(1),
+                KeyCode::Enter => {
+                    let mode = if *selected == 0 { anthropic::Mode::Subscription } else { anthropic::Mode::Console };
+                    self.step = Step::SigningIn(SignInWait::new(SignInKind::Anthropic(mode)));
+                    return Outcome::effect(Effect::StartSignIn(SignInKind::Anthropic(mode)));
+                }
+                _ => {}
+            },
             Step::SigningIn(wait) => {
-                // A failed sign-in can be tried again.
-                if key.code == KeyCode::Enter && matches!(wait.state, SetupState::Failed(_)) {
-                    *wait = SignInWait::new();
-                    return Outcome::effect(Effect::StartSignIn);
+                if wait.pastes_code() {
+                    match key.code {
+                        KeyCode::Char('u') if ctrl => {
+                            wait.code = Zeroizing::new(String::new());
+                            wait.state = SetupState::Editing;
+                        }
+                        KeyCode::Char(c) if types_text(&key) && !wait.signed_in => {
+                            wait.code.push(c);
+                            wait.state = SetupState::Editing;
+                        }
+                        KeyCode::Backspace if !wait.signed_in => {
+                            wait.code.pop();
+                            wait.state = SetupState::Editing;
+                        }
+                        KeyCode::Enter if !wait.signed_in => {
+                            if matches!(wait.state, SetupState::Failed(_)) {
+                                // The exchange used up the code (or never reached Anthropic):
+                                // a new sign-in is the only way on.
+                                let SignInKind::Anthropic(mode) = wait.kind else {
+                                    unreachable!("a code belongs to Anthropic")
+                                };
+                                *wait = SignInWait::new(SignInKind::Anthropic(mode));
+                                return Outcome::effect(Effect::StartSignIn(SignInKind::Anthropic(mode)));
+                            }
+                            if wait.code.trim().is_empty() {
+                                wait.state = SetupState::Failed("Paste the code Anthropic showed first.".into());
+                            } else {
+                                wait.state = SetupState::Checking;
+                                return Outcome::effect(Effect::FinishSignIn(Secret::new(wait.code.as_str())));
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if key.code == KeyCode::Enter && matches!(wait.state, SetupState::Failed(_)) {
+                    // A failed sign-in can be tried again.
+                    *wait = SignInWait::new(SignInKind::OpenRouter);
+                    return Outcome::effect(Effect::StartSignIn(SignInKind::OpenRouter));
                 }
             }
             Step::Cloud(form) => {
@@ -703,11 +792,20 @@ impl Setup {
                 Step::Key(KeyForm::for_provider(provider, url))
             }
             // Leaving OpenRouter's sign-in or picker forgets the sign-in (and the key held for it).
-            Step::Pick(_) | Step::SigningIn(_) => {
+            Step::Pick(_) => {
                 self.step = Step::Choose { selected: 2 };
                 return Outcome::effect(Effect::CancelSignIn);
             }
+            Step::SigningIn(wait) => {
+                let back = match wait.kind {
+                    SignInKind::OpenRouter => Step::Choose { selected: 2 },
+                    SignInKind::Anthropic(_) => Step::AnthropicChoice { selected: 0 },
+                };
+                self.step = back;
+                return Outcome::effect(Effect::CancelSignIn);
+            }
             Step::OpenRouterNotice => Step::Choose { selected: 2 },
+            Step::AnthropicChoice { .. } => Step::Choose { selected: 3 },
             Step::Cloud(form) => {
                 Step::Choose { selected: FIRST_CLOUD_CHOICE + CLOUDS.iter().position(|k| *k == form.kind).unwrap_or(0) }
             }
@@ -722,6 +820,7 @@ fn choice(index: usize) -> Step {
         0 => Step::Key(KeyForm::new()),
         1 => Step::LocalUrl(UrlForm::local(LM_STUDIO_URL)),
         2 => Step::OpenRouterNotice,
+        3 => Step::AnthropicChoice { selected: 0 },
         n if n >= FIRST_CLOUD_CHOICE => match CLOUDS.get(n - FIRST_CLOUD_CHOICE) {
             Some(kind) => Step::Cloud(CloudForm::new(*kind)),
             None => Step::Choose { selected: 0 },
@@ -844,7 +943,7 @@ mod tests {
         setup.key(key(KeyCode::Char('3')));
         assert!(matches!(setup.step, Step::OpenRouterNotice));
         assert!(setup.key(key(KeyCode::Char('x'))).effects.is_empty(), "only an explicit yes starts it");
-        assert_eq!(setup.key(key(KeyCode::Char('y'))).effects, vec![Effect::StartSignIn]);
+        assert_eq!(setup.key(key(KeyCode::Char('y'))).effects, vec![Effect::StartSignIn(SignInKind::OpenRouter)]);
         assert!(matches!(&setup.step, Step::SigningIn(wait) if wait.state == SetupState::Checking));
     }
 
@@ -862,7 +961,11 @@ mod tests {
         setup.key(key(KeyCode::Enter));
         setup.key(key(KeyCode::Char('y')));
         setup.failed("Sign-in timed out; start it again");
-        assert_eq!(setup.key(key(KeyCode::Enter)).effects, vec![Effect::StartSignIn], "enter tries again");
+        assert_eq!(
+            setup.key(key(KeyCode::Enter)).effects,
+            vec![Effect::StartSignIn(SignInKind::OpenRouter)],
+            "enter tries again"
+        );
     }
 
     #[test]
@@ -895,6 +998,44 @@ mod tests {
         setup.key(key(KeyCode::Char('y')));
         setup.models_listed(Ok(vec![openrouter_model("m", true, false)]));
         assert_eq!(setup.key(key(KeyCode::Esc)).effects, vec![Effect::CancelSignIn]);
+    }
+
+    #[test]
+    fn anthropic_signs_in_by_subscription_or_console_and_pastes_its_code() {
+        let mut setup = Setup::new(true);
+        setup.key(key(KeyCode::Char('4')));
+        assert!(matches!(setup.step, Step::AnthropicChoice { selected: 0 }));
+        setup.key(key(KeyCode::Down));
+        assert_eq!(
+            setup.key(key(KeyCode::Enter)).effects,
+            vec![Effect::StartSignIn(SignInKind::Anthropic(anthropic::Mode::Console))]
+        );
+        let Step::SigningIn(wait) = &setup.step else { panic!("signing in") };
+        assert!(wait.pastes_code() && wait.masked().is_empty());
+
+        setup.sign_in_started("https://platform.claude.com/oauth/authorize?x".into(), false);
+        assert!(setup.key(key(KeyCode::Enter)).effects.is_empty(), "no code yet");
+        assert!(matches!(setup.state(), Some(SetupState::Failed(m)) if m.contains("Paste the code")));
+        type_text(&mut setup, "the-code#the-state");
+        assert_eq!(
+            setup.key(key(KeyCode::Enter)).effects,
+            vec![Effect::FinishSignIn(Secret::new("the-code#the-state"))]
+        );
+        assert_eq!(setup.state(), Some(&SetupState::Checking));
+
+        setup.failed("that code is from another sign-in");
+        assert_eq!(setup.key(key(KeyCode::Esc)).effects, vec![Effect::CancelSignIn]);
+        assert!(matches!(setup.step, Step::AnthropicChoice { .. }), "back to the method");
+    }
+
+    #[test]
+    fn a_pasted_code_goes_into_the_anthropic_sign_in() {
+        let mut setup = Setup::new(true);
+        setup.key(key(KeyCode::Char('4')));
+        setup.key(key(KeyCode::Enter));
+        setup.paste("abc#def\n");
+        let Step::SigningIn(wait) = &setup.step else { panic!("signing in") };
+        assert_eq!(wait.code.as_str(), "abc#def");
     }
 
     #[test]
@@ -996,7 +1137,7 @@ mod tests {
     #[test]
     fn a_key_provider_lists_its_models_with_the_key_and_saves_the_one_picked() {
         let mut setup = Setup::new(true);
-        setup.key(key(KeyCode::Char('4')));
+        setup.key(key(KeyCode::Char('5')));
         assert!(matches!(&setup.step, Step::Key(f) if f.provider == Some(crate::providers::GEMINI)));
         type_text(&mut setup, "AIza-key-0123");
         let key_secret = Secret::new("AIza-key-0123");
@@ -1021,13 +1162,13 @@ mod tests {
         let Step::Key(form) = &setup.step else { panic!("back to the key") };
         assert_eq!(form.masked(), "", "the key is typed again, never shown");
         setup.key(key(KeyCode::Esc));
-        assert!(matches!(setup.step, Step::Choose { selected: 3 }));
+        assert!(matches!(setup.step, Step::Choose { selected: 4 }));
     }
 
     #[test]
     fn a_custom_server_asks_for_its_url_then_its_key() {
         let mut setup = Setup::new(true);
-        setup.key(key(KeyCode::Char('8')));
+        setup.key(key(KeyCode::Char('9')));
         assert!(matches!(&setup.step, Step::LocalUrl(f) if f.custom && f.url == "https://"));
         type_text(&mut setup, "llm.example.com/v1");
         assert!(setup.key(key(KeyCode::Enter)).effects.is_empty(), "nothing is checked before the key");
@@ -1050,11 +1191,15 @@ mod tests {
     #[test]
     fn a_cloud_is_chosen_filled_in_and_left_back_to_its_row() {
         let mut setup = Setup::new(false);
-        setup.key(key(KeyCode::Char('9')));
+        // Bedrock is the tenth choice: past the digits, so it is reached with the arrows.
+        for _ in 0..9 {
+            setup.key(key(KeyCode::Down));
+        }
+        setup.key(key(KeyCode::Enter));
         let Step::Cloud(form) = &setup.step else { panic!("Bedrock's form") };
         assert_eq!(form.kind, crate::cloud::CloudKind::Bedrock);
         setup.key(key(KeyCode::Esc));
-        assert!(matches!(setup.step, Step::Choose { selected: 8 }), "back on its row");
+        assert!(matches!(setup.step, Step::Choose { selected: 9 }), "back on its row");
         for _ in 0..2 {
             setup.key(key(KeyCode::Down));
         }
