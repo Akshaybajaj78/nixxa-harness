@@ -1,9 +1,10 @@
 //! Sign-in methods: flows that turn a browser sign-in into a stored credential (ARCHITECTURE §6).
 //! Each is a concrete type the harness drives; none opens a browser or draws anything.
 //!
-//! Only providers that officially allow third-party apps to sign users in get a method
-//! (D-017). Stage 3 has one: OpenRouter's OAuth PKCE flow.
+//! OpenRouter's OAuth PKCE flow is a loopback sign-in; Anthropic's is the code-paste flow
+//! Claude Code uses, for a Claude subscription or an Anthropic Console API key (D-136).
 
+pub mod anthropic;
 mod loopback;
 pub mod openrouter;
 mod pkce;
@@ -14,6 +15,10 @@ pub enum SignInError {
     /// The local callback listener couldn't start.
     #[error("couldn't start the sign-in listener: {0}")]
     Listener(String),
+    /// Something in this process failed before the provider was reached (the random generator,
+    /// say).
+    #[error("sign-in couldn't run: {0}")]
+    Local(String),
     /// Nobody came back from the browser in time.
     #[error("sign-in timed out; start it again")]
     TimedOut,

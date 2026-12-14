@@ -352,6 +352,14 @@ async fn removing_a_signed_in_account_revokes_its_token_or_says_what_to_do() {
     assert!(why.contains("the provider is down") && why.contains("revoke it"), "{why}");
     assert!(credentials.list(None).await.unwrap().is_empty(), "removed anyway");
 
+    // An issuer for the provider doesn't claim a user-made API key was revoked.
+    let issuer = Issuer::new(None);
+    let credentials =
+        KeychainCredentials::in_memory(KeychainConfig { issuers: vec![issuer.clone()], ..KeychainConfig::default() });
+    credentials.add(acct("test", "key"), key("sk-user-made-0001")).await.unwrap();
+    assert_eq!(credentials.remove(&acct("test", "key")).await.unwrap(), Revocation::NotApplicable);
+    assert!(issuer.revoked.lock().unwrap().is_empty(), "nothing was revoked at the provider");
+
     let openrouter =
         Credential::BearerToken { token: Secret::new("sk-or-v1-signed-0000"), expires_at: None, refresh: None };
     credentials.add(acct("openrouter", "default"), openrouter).await.unwrap();
