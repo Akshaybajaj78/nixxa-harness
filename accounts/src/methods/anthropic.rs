@@ -208,7 +208,10 @@ impl Pending {
             .await
             .map_err(SignInError::Network)?;
         if status != 200 {
-            return Err(SignInError::Exchange(format!("HTTP {status}: {}", self.describe(&value, &[code]))));
+            return Err(SignInError::Exchange(match rate_limited(status) {
+                Some(words) => words.to_string(),
+                None => format!("HTTP {status}: {}", self.describe(&value, &[code])),
+            }));
         }
         let access = field(&value, "access_token")
             .ok_or_else(|| SignInError::Exchange("the answer had no access token".into()))?;
@@ -246,10 +249,10 @@ impl Pending {
         let bytes = response.bytes().await.map_err(|err| SignInError::Network(describe(&err)))?;
         let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         if status != 200 {
-            return Err(SignInError::Exchange(format!(
-                "the API key couldn't be created: HTTP {status}: {}",
-                self.describe(&value, &[access])
-            )));
+            return Err(SignInError::Exchange(match rate_limited(status) {
+                Some(words) => words.to_string(),
+                None => format!("the API key couldn't be created: HTTP {status}: {}", self.describe(&value, &[access])),
+            }));
         }
         field(&value, "raw_key")
             .map(Secret::new)
@@ -298,6 +301,9 @@ impl TokenIssuer for AnthropicIssuer {
             .await
             .map_err(|err| format!("couldn't reach Anthropic: {err}"))?;
         if status != 200 {
+            if let Some(words) = rate_limited(status) {
+                return Err(words.to_string());
+            }
             return Err(printable(
                 &format!(
                     "Anthropic refused: HTTP {status}: {}",
@@ -330,6 +336,9 @@ impl TokenIssuer for AnthropicIssuer {
         if (200..300).contains(&status) {
             return Ok(());
         }
+        if let Some(words) = rate_limited(status) {
+            return Err(words.to_string());
+        }
         Err(printable(
             &format!(
                 "Anthropic answered HTTP {status}: {}",
@@ -349,26 +358,52 @@ fn client(config: &AnthropicSignInConfig) -> Result<reqwest::Client, SignInError
         .map_err(|err| SignInError::Network(err.to_string()))
 }
 
+/// How many times a rate-limited request is tried again, and how long it waits between tries
+/// when the provider gives no `Retry-After` (doubling, up to [`MAX_RETRY_WAIT`]).
+const RATE_LIMIT_TRIES: usize = 3;
+const RETRY_WAIT: Duration = Duration::from_secs(2);
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
+
 /// One POST, with the token endpoint's User-Agent. Returns the status and the JSON body (Null
-/// when it isn't JSON).
+/// when it isn't JSON). A rate-limited request (HTTP 429) is tried again, since the provider
+/// processed nothing: the same code or refresh token stays usable.
 async fn post(
     client: &reqwest::Client,
     url: &str,
     body: Option<&[u8]>,
     content_type: &str,
 ) -> Result<(u16, Value), String> {
-    let mut request = client
-        .post(url)
-        .header("content-type", content_type)
-        .header("user-agent", TOKEN_USER_AGENT)
-        .header("accept", "application/json");
-    if let Some(body) = body {
-        request = request.body(body.to_vec());
+    let mut attempt = 0;
+    loop {
+        let mut request = client
+            .post(url)
+            .header("content-type", content_type)
+            .header("user-agent", TOKEN_USER_AGENT)
+            .header("accept", "application/json");
+        if let Some(body) = body {
+            request = request.body(body.to_vec());
+        }
+        let response = request.send().await.map_err(|err| describe(&err))?;
+        let status = response.status().as_u16();
+        let wait = retry_after(response.headers()).unwrap_or(RETRY_WAIT * 2u32.pow(attempt as u32));
+        let bytes = response.bytes().await.map_err(|err| describe(&err))?;
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        attempt += 1;
+        if status != 429 || attempt >= RATE_LIMIT_TRIES {
+            return Ok((status, value));
+        }
+        tokio::time::sleep(wait.min(MAX_RETRY_WAIT)).await;
     }
-    let response = request.send().await.map_err(|err| describe(&err))?;
-    let status = response.status().as_u16();
-    let bytes = response.bytes().await.map_err(|err| describe(&err))?;
-    Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+}
+
+/// The provider's `Retry-After`, in seconds (an HTTP date is ignored: the backoff applies).
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers.get("retry-after")?.to_str().ok()?.trim().parse::<u64>().ok().map(Duration::from_secs)
+}
+
+/// A rate limit in words: whose it is, so it isn't mistaken for Nixxa's own.
+fn rate_limited(status: u16) -> Option<&'static str> {
+    (status == 429).then_some("Anthropic is rate limiting this request (HTTP 429); wait a minute and try again")
 }
 
 /// A non-empty string field.
@@ -473,7 +508,7 @@ mod tests {
                     }
                 }
                 let response = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 stream.write_all(response.as_bytes()).await.unwrap();
@@ -569,6 +604,21 @@ mod tests {
         let (_url, pending) = sign_in.start(Mode::Subscription).unwrap();
         let err = pending.finish("code#a-different-state").await.unwrap_err();
         assert_eq!(err, SignInError::Denied("that code is from another sign-in; start this one again".into()));
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_exchange_is_tried_again() {
+        let (base, seen) = mock(vec![
+            ("/v1/oauth/token", 429, r#"{"type":"error","error":{"type":"rate_limit_error"}}"#),
+            ("/v1/oauth/token", 200, r#"{"access_token":"after-the-wait","refresh_token":"r","expires_in":3600}"#),
+        ])
+        .await;
+        let sign_in = AnthropicSignIn::new(config(&base)).unwrap();
+        let (_url, pending) = sign_in.start(Mode::Subscription).unwrap();
+        let credential = pending.finish("the-code").await.unwrap();
+        let Credential::BearerToken { token, .. } = credential else { panic!("a bearer token") };
+        assert_eq!(token.expose(), "after-the-wait");
+        assert_eq!(seen.lock().unwrap().len(), 2, "the code was sent twice, the first time refused");
     }
 
     #[tokio::test]
