@@ -11,7 +11,7 @@ Replace one, and the rest never notice.
 
 > **Status: Stage 3 — Real brain (in progress).** `cargo run -p nixxa-harness` talks to Claude (`claude-sonnet-5-5` by default) with streaming and
 > tool use, or to a **local model** (LM Studio / Ollama, through their OpenAI-compatible
-> endpoint), or to **OpenRouter** after signing in through the browser, all chosen on the setup
+> endpoint), or to **OpenRouter** or **Anthropic** after signing in through the browser, all chosen on the setup
 > screen. Keys stay in the OS keychain, never in a file. The live checks against the Anthropic API haven't been run yet.
 >
 > **Stage 4 — Real sandbox (Linux): done.** Every launch asks where the agent works: an **empty
@@ -124,7 +124,7 @@ goes through one place, and you can keep several accounts per provider (e.g. *wo
 |---|---|---|
 | API key | Anthropic, OpenAI, Google Gemini, OpenRouter, Mistral, Groq, Context7, any OpenAI-compatible endpoint | paste the key (masked), Nixxa validates it with a cheap test call |
 | Cloud account | Claude on Amazon Bedrock; Gemini or Claude on Google Vertex AI; OpenAI models or Claude on Azure / Microsoft Foundry | name your AWS profile, gcloud configuration or Entra tenant; Nixxa asks the cloud's own CLI (`aws`, `gcloud`, `az`) for short-lived credentials and never stores them |
-| Sign-in (OAuth) | Providers that officially allow third-party apps to sign in | browser or device-code login, tokens refreshed automatically |
+| Sign-in (OAuth) | OpenRouter; Anthropic (a Claude subscription or Console account) | browser login; subscription tokens refreshed and revoked automatically |
 | Local | Ollama, LM Studio, llama.cpp server | base URL, no secret |
 | Environment | `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY`, `CONTEXT7_API_KEY` (Context7's key, not a model's) | picked up automatically as a read-only account |
 
@@ -226,6 +226,12 @@ come back to it later.
    marked), and the key is saved in the OS keychain as `openrouter:default`. Usage is billed to
    your OpenRouter account. Nixxa can't revoke the key for you: delete it in your OpenRouter key
    settings when you're done.
+
+4. **Sign in with Anthropic.** Choose a Claude subscription (Pro/Max) or an Anthropic Console
+   account. Your browser opens Anthropic's sign-in page; approve it, copy the code it shows, and
+   paste it back into Nixxa. A subscription is saved as `anthropic:claude`, with its access token
+   renewed in the keychain; a Console sign-in creates an API key, saved as `anthropic:console`.
+   Your use of a Claude plan is between you and Anthropic.
 
 Nixxa starts with whichever account you set up last, and remembers it across restarts. Setting up
 another one switches to it right away, in a new session.
