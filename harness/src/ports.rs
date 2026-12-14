@@ -29,6 +29,8 @@ pub(crate) enum UiEvent {
     /// The browser came back with a key (or why not). The key goes no further than the UI loop,
     /// which holds it until a model is chosen.
     SignedIn(Result<nixxa_contracts::Secret, String>),
+    /// Anthropic's code was exchanged: the credential to save, or why not.
+    AnthropicSignedIn(Result<nixxa_contracts::Credential, String>),
     /// Auto mode approved this action without asking (D-052).
     AutoApproved(ActionId),
     /// The accounts for the accounts screen, or why not.

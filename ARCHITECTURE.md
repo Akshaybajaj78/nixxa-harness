@@ -548,7 +548,7 @@ Any account, any provider, any integration — and as many per provider as the u
 |---|---|---|
 | `ApiKey` | Anthropic Console, OpenAI, Gemini, OpenRouter, Mistral, Groq, Context7, OpenAI-compatible endpoints | key in OS keychain |
 | `Cloud` | Bedrock, Vertex AI, Azure / Microsoft Foundry | the name of the user's own profile (AWS profile, gcloud configuration, Entra tenant); short-lived credentials from the cloud's own CLI, in memory only (D-114) |
-| `SignIn` | providers that officially allow third-party OAuth sign-in. First: OpenRouter's OAuth PKCE flow (Stage 3), which issues a user-controlled key | the key or token in the OS keychain; refresh where a provider issues expiring tokens (Stage 9) |
+| `SignIn` | providers that officially allow third-party OAuth sign-in: OpenRouter's OAuth PKCE flow (Stage 3), which issues a user-controlled key, and Anthropic's sign-in (D-136: a Claude subscription, or a Console-created API key) | the key or token in the OS keychain; refresh where a provider issues expiring tokens (Stage 9) |
 | `Local` | Ollama, LM Studio, llama.cpp | base URL only |
 | `Env` | `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY`, `CONTEXT7_API_KEY` (documentation only, D-135) (not `GOOGLE_API_KEY`, D-102) | not stored; read at startup, shown as a read-only account |
 
@@ -557,10 +557,11 @@ accounts module stays generic; a provider-specific sign-in flow lives in
 `accounts/src/methods/` and is enabled per provider.
 
 **Subscription logins.** A provider's consumer-subscription login is only implemented when the
-provider officially permits third-party apps to use it. Anthropic currently does not allow
-third-party products to offer claude.ai login without approval, so Anthropic models are
-reached through API keys or cloud accounts. Every new sign-in flow gets its terms checked and
-recorded in the DESIGN.md decision log before it is built.
+provider officially permits third-party apps to use it, and each flow's terms are recorded in the
+DESIGN.md decision log. Anthropic's sign-in (D-136, which supersedes D-091's "no") is offered at
+the user's request, as OpenCode and omo offer it: it records Anthropic's stated policy and leaves
+plan terms between the user and Anthropic. Anthropic models are also reached through API keys or
+cloud accounts.
 
 ### Storage
 - **Secrets:** OS keychain via one cross-platform layer — Secret Service (Linux), Keychain

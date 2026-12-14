@@ -15,7 +15,7 @@ accounts per provider), and hands out a valid credential on request.
 |---|---|
 | API key | Anthropic Console, OpenAI, Gemini, OpenRouter, Mistral, Groq, Context7, OpenAI-compatible |
 | Cloud | Bedrock, Vertex AI, Azure / Microsoft Foundry |
-| Sign-in (OAuth) | only providers that officially allow third-party apps |
+| Sign-in (OAuth) | OpenRouter, Anthropic (Claude subscription or Console) |
 | Local | Ollama, LM Studio, llama.cpp |
 | Env | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, … (read-only) |
 
@@ -86,9 +86,9 @@ claude-mem or the model's context. See [ARCHITECTURE.md § 6](../ARCHITECTURE.md
   (`start() -> (auth_url, Pending)`, then `Pending::finish().await -> Credential`), with a
   provider-neutral PKCE helper (S256, `ring`) and a loopback listener: 127.0.0.1 only (and
   `[::1]` on the same port), one request on `/callback`, 404 for anything else, a 5-minute
-  timeout, cancelled by dropping. Accounts opens no browser and draws nothing. Other providers'
-  subscription sign-ins were checked and aren't permitted or need an approval Nixxa doesn't have
-  (D-091 to D-097).
+  timeout, cancelled by dropping. `AnthropicSignIn` runs Anthropic's code-paste OAuth in two
+  modes (D-136): a Claude subscription, whose tokens `AnthropicIssuer` renews and revokes, or a
+  Console sign-in that creates an API key. Accounts opens no browser and draws nothing.
 - **Fingerprints (D-075):** `fingerprints()` gives the scrubber salted fingerprints of every key,
   token and refresh token held, environment ones included, never the secrets.
 - **Threading:** storage calls run on tokio's blocking pool, so use it inside a tokio runtime.
