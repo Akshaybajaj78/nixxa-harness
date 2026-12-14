@@ -16,7 +16,7 @@ use crate::policy_view::Tone;
 use crate::safe;
 use crate::sessions::ago;
 use crate::setup::{
-    CHOICES, LM_STUDIO_URL, OLLAMA_URL, PRIVACY_NOTICE, PRIVACY_SHORT, SetupState, Source, Step, VaultStage,
+    CHOICES, LM_STUDIO_URL, OLLAMA_URL, PRIVACY_NOTICE, PRIVACY_SHORT, SetupState, SignInKind, Source, Step, VaultStage,
 };
 use crate::terminal::State as TermState;
 use crate::undo::{self, Diff as UndoDiff};
@@ -113,7 +113,10 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
         draw_approval(frame, app, theme, prompt_over);
     }
     draw_plan(frame, app, theme, body);
-    draw_setup(frame, app, theme, body);
+    // The place question comes before setup: nothing of the screen underneath shows.
+    if app.place.is_none() {
+        draw_setup(frame, app, theme, body);
+    }
     draw_sessions(frame, app, theme, body);
     draw_accounts(frame, app, theme, body);
     draw_profile(frame, app, theme, body);
@@ -634,6 +637,8 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
             Step::Choose { .. } => format!("↑/↓ choose · enter select · {leave}"),
             Step::Pick(_) => format!("type to filter · ↑/↓ choose · enter select · {leave}"),
             Step::OpenRouterNotice => "y sign in · esc back".to_string(),
+            Step::AnthropicChoice { .. } => "↑/↓ choose · enter sign in · esc back".to_string(),
+            Step::SigningIn(wait) if wait.pastes_code() => "paste the code · enter sign in · esc cancel".to_string(),
             Step::SigningIn(_) => "esc cancel".to_string(),
             Step::Key(_) | Step::LocalUrl(_) => format!("enter check & save · ctrl-u clear · {leave}"),
             Step::Cloud(_) => format!(
@@ -835,6 +840,7 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
                 "Claude, with your API key",
                 "LM Studio, Ollama or another server on this machine",
                 "many models, billed to your OpenRouter account",
+                "a Claude subscription (Pro/Max), or a Console API key",
                 "Gemini models, with a key from Google AI Studio",
                 "GPT models, with a key from the OpenAI platform",
                 "Mistral models, with a key from La Plateforme",
@@ -1019,33 +1025,83 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
             ]));
             (" OpenRouter: privacy ", lines)
         }
+        Step::AnthropicChoice { selected } => {
+            let mut lines = vec![
+                Line::raw("Sign in with Anthropic in your browser."),
+                Line::styled(
+                    "Anthropic shows a code on its page; you paste it back here. Nixxa never sees your password.",
+                    theme.dim(),
+                ),
+                Line::default(),
+            ];
+            let methods = [
+                ("Claude subscription (Pro/Max)", "use your Claude plan with Nixxa"),
+                ("Create an API key (Console)", "a permanent key for your Anthropic Console account"),
+            ];
+            for (i, (name, detail)) in methods.iter().enumerate() {
+                let marker = if i == *selected { "›" } else { " " };
+                let style = if i == *selected { theme.accent() } else { Style::new() };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{marker} {}  {name}", i + 1), style.add_modifier(Modifier::BOLD)),
+                    Span::styled(format!(" — {detail}"), theme.dim()),
+                ]));
+            }
+            lines.push(Line::default());
+            lines.push(Line::styled("Your use of a Claude plan is between you and Anthropic.", theme.dim()));
+            (" Sign in with Anthropic ", lines)
+        }
         Step::SigningIn(wait) => {
+            let provider = match wait.kind {
+                SignInKind::OpenRouter => "OpenRouter",
+                SignInKind::Anthropic(_) => "Anthropic",
+            };
             let mut lines = Vec::new();
             match &wait.url {
                 None => lines.push(Line::raw("Starting the sign-in…")),
                 Some(url) => {
                     lines.push(Line::raw(if wait.browser_opened {
-                        "Your browser opened OpenRouter's sign-in page. If it didn't, open this address:"
+                        format!("Your browser opened {provider}'s sign-in page. If it didn't, open this address:")
                     } else {
-                        "Open this address in your browser to sign in:"
+                        "Open this address in your browser to sign in:".to_string()
                     }));
                     lines.push(Line::styled(safe::line(url), theme.accent()));
                 }
             }
             lines.push(Line::default());
-            let waiting = if wait.signed_in {
-                "Signed in. Loading OpenRouter's models…"
-            } else {
-                "Waiting for sign-in… (esc to cancel)"
-            };
-            match &wait.state {
-                SetupState::Failed(message) => {
-                    lines.push(Line::styled(format!("✗ {}", safe::line(message)), theme.bad()));
-                    lines.push(Line::styled("enter: try again · esc: back", theme.dim()));
+            if wait.pastes_code() {
+                lines.push(Line::raw("After you approve, Anthropic shows a code. Paste it here:"));
+                let masked = wait.masked();
+                cursor = Some((lines.len(), 6 + masked.chars().count()));
+                lines.push(Line::from(vec![Span::styled("Code  ", theme.dim()), Span::raw(masked)]));
+                lines.push(Line::default());
+                match &wait.state {
+                    SetupState::Failed(message) => {
+                        lines.push(Line::styled(format!("✗ {}", safe::line(message)), theme.bad()));
+                        lines.push(Line::styled("enter: start again · esc: back", theme.dim()));
+                    }
+                    _ if wait.signed_in => {
+                        lines.push(Line::styled("● Signed in. Saving the account…", theme.pending()))
+                    }
+                    SetupState::Checking => {
+                        lines.push(Line::styled("● Waiting for the code… (esc to cancel)", theme.pending()))
+                    }
+                    SetupState::Editing => lines.push(Line::raw("enter: sign in · esc: cancel")),
                 }
-                _ => lines.push(Line::styled(format!("● {waiting}"), theme.pending())),
+            } else {
+                let waiting = if wait.signed_in {
+                    "Signed in. Loading OpenRouter's models…"
+                } else {
+                    "Waiting for sign-in… (esc to cancel)"
+                };
+                match &wait.state {
+                    SetupState::Failed(message) => {
+                        lines.push(Line::styled(format!("✗ {}", safe::line(message)), theme.bad()));
+                        lines.push(Line::styled("enter: try again · esc: back", theme.dim()));
+                    }
+                    _ => lines.push(Line::styled(format!("● {waiting}"), theme.pending())),
+                }
             }
-            (" Sign in with OpenRouter ", lines)
+            (if wait.pastes_code() { " Sign in with Anthropic " } else { " Sign in with OpenRouter " }, lines)
         }
     };
     lines.insert(0, Line::default());
@@ -1900,7 +1956,11 @@ pub(crate) mod tests {
     fn a_cloud_form_shows_each_field_the_selected_ones_hint_and_how_it_signs_in() {
         let mut app = App::new(false);
         let mut setup = crate::setup::Setup::new(false);
-        setup.key(crate::app::tests::key(KeyCode::Char('9')));
+        // Bedrock is the tenth choice: past the digits, so it is reached with the arrows.
+        for _ in 0..9 {
+            setup.key(crate::app::tests::key(KeyCode::Down));
+        }
+        setup.key(crate::app::tests::key(KeyCode::Enter));
         app.setup = Some(setup);
         let shown = screen(&mut app, 160, 40);
         for text in ["Cloud account", "Amazon Bedrock", "AWS profile", "Region", "Model", "its name in ~/.aws/config"] {
@@ -2422,7 +2482,7 @@ pub(crate) mod tests {
         let key = crate::app::tests::key;
         let mut app = started();
         app.open_setup(false);
-        app.handle_key(key(KeyCode::Char('8')));
+        app.handle_key(key(KeyCode::Char('9')));
         let screen = screen_of(&mut app);
         assert!(
             screen.contains("OpenAI-compatible server") && screen.contains("replaces the one set up before"),

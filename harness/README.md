@@ -79,19 +79,20 @@ See [ARCHITECTURE.md](../ARCHITECTURE.md) for how this module fits the whole.
      models the server says can't use tools, are hidden; `tools ✓` when it says they can) →
      `verify` → saved as `local:default` with the model.
   3. **OpenRouter sign-in** (below).
-  4. to 8. **Gemini, OpenAI, Mistral, Groq, another OpenAI-compatible server** (D-102,
+  4. **Anthropic sign-in:** a Claude subscription or a Console-created API key (below).
+  5. to 9. **Gemini, OpenAI, Mistral, Groq, another OpenAI-compatible server** (D-102,
      `providers.rs`): the key (masked) → the provider's models listed with it (the free check of
      the key; models that can't use tools are hidden) → the pick is checked with `verify` →
      saved as `<provider>:default` with the model, and a custom server's URL as the account's
      `url` setting. A custom server asks for its URL first. The brain is picked from the account's
      provider (`wiring::Models::brain_for`).
-  9. to 11. **Amazon Bedrock, Google Vertex AI, Azure / Microsoft Foundry** (`cloud.rs`, D-114,
-     D-115): one form each: the profile (AWS profile, gcloud configuration, Entra tenant), where
-     it points (region; project and location; endpoint and API) and the model or deployment.
-     `Models::save_cloud` gets a session through a throwaway in-memory account and checks the
-     model with a one-token request; then the account is saved with its place as the
-     `cloud.<provider>:<label>` setting. On Vertex, a `claude-` model goes to Claude's route,
-     any other to Gemini's.
+  10. to 12. **Amazon Bedrock, Google Vertex AI, Azure / Microsoft Foundry** (`cloud.rs`, D-114,
+      D-115): one form each: the profile (AWS profile, gcloud configuration, Entra tenant), where
+      it points (region; project and location; endpoint and API) and the model or deployment.
+      `Models::save_cloud` gets a session through a throwaway in-memory account and checks the
+      model with a one-token request; then the account is saved with its place as the
+      `cloud.<provider>:<label>` setting. On Vertex, a `claude-` model goes to Claude's route,
+      any other to Gemini's.
 
   3. **Sign in with OpenRouter:** a privacy notice the user confirms (`y`) → `OpenRouterSignIn`
      starts a loopback listener → the browser opens the page (`browser.rs`: `xdg-open` / `open` /
@@ -100,6 +101,15 @@ See [ARCHITECTURE.md](../ARCHITECTURE.md) for how this module fits the whole.
      memory only → a picker of OpenRouter's tool-capable models (type to filter; free ones marked;
      the privacy reminder repeated) → `verify` (key at `GET /key`, then the model) → saved as
      `openrouter:default`. The note after saving says where to revoke the key.
+
+  4. **Sign in with Anthropic** (D-136): a method menu (Claude subscription, or a Console API
+     key) → `AnthropicSignIn::start` builds the PKCE approval URL (no listener: Anthropic's
+     callback page shows the code) → the browser opens it, or the address is shown to copy →
+     the user pastes `code#state` → `Pending::finish` exchanges it at Anthropic's token
+     endpoint. A subscription becomes a `BearerToken` with its expiry and refresh token, saved
+     as `anthropic:claude`; the Console's temporary token is turned into a permanent key, saved
+     as `anthropic:console`. `AnthropicIssuer` (given to the keychain in `wiring`) renews the
+     subscription's token and revokes it when the account is removed.
 
   Saving an account starts a session with it, replacing the running one (key rotation for the
   account in use excepted).

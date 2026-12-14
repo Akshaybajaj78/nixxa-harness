@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nixxa_accounts::cloud::{CloudCli, CloudSource};
-use nixxa_accounts::{ENV_ACCOUNT, EnvKey, KeychainConfig, KeychainCredentials, StorageStatus};
+use nixxa_accounts::methods::anthropic::{AnthropicIssuer, AnthropicSignInConfig};
+use nixxa_accounts::{ENV_ACCOUNT, EnvKey, KeychainConfig, KeychainCredentials, StorageStatus, TokenIssuer};
 use nixxa_brain::fake::ScriptedBrain;
 use nixxa_brain::{
     AnthropicBrain, AnthropicConfig, ModelInfo, OpenAiCompatBrain, OpenAiCompatConfig, Profile, ServerContext,
@@ -225,11 +226,17 @@ impl Models {
             .map(|(provider, secret)| EnvKey { provider: ProviderId::new(provider), secret: secret.clone() })
             .collect();
         let cloud = CloudCli::all();
+        // Anthropic sign-ins (D-136) renew and revoke through this; it does nothing until an
+        // Anthropic sign-in account exists.
+        let issuer: Arc<dyn TokenIssuer> = Arc::new(
+            AnthropicIssuer::new(AnthropicSignInConfig::default())
+                .map_err(|err| format!("could not set up Anthropic sign-in: {err}"))?,
+        );
         let accounts = KeychainConfig {
             env_keys,
             lock_file: crate::paths::accounts_lock(),
+            issuers: vec![issuer],
             cloud: cloud.clone(),
-            ..KeychainConfig::default()
         };
         let credentials = Arc::new(KeychainCredentials::new(accounts));
         let anthropic = AnthropicBrain::new(credentials.clone(), config(settings))
@@ -684,6 +691,33 @@ impl Models {
         Ok(info)
     }
 
+    /// Saves an Anthropic sign-in's credential (D-136): a Claude subscription token as
+    /// `anthropic:claude`, or the API key the Console flow created as `anthropic:console`, and
+    /// makes it the account sessions start with. Nothing is checked live here: the sign-in
+    /// already proved the account.
+    pub(crate) async fn save_anthropic_sign_in(&self, credential: Credential) -> Result<AccountInfo, String> {
+        let label = match &credential {
+            Credential::BearerToken { .. } => "claude",
+            Credential::ApiKey(_) => "console",
+            other => {
+                return Err(format!("Anthropic sign-in produced {:?}, which can't be saved", other.method()));
+            }
+        };
+        let account = AccountRef::new(ANTHROPIC, label);
+        let info = self.credentials.add(account.clone(), credential).await.map_err(|err| match err {
+            CredentialsError::Storage(message) => {
+                format!("Signed in, but the OS keychain couldn't store it ({message}).")
+            }
+            other => other.to_string(),
+        })?;
+        self.credentials
+            .set_setting(ACTIVE_ACCOUNT, Some(&account.to_string()))
+            .await
+            .map_err(|err| format!("Couldn't save the account choice: {err}"))?;
+        tracing::info!(account = %account, "Anthropic sign-in account saved");
+        Ok(info)
+    }
+
     /// A local account's server URL.
     pub(crate) async fn local_url(&self, account: &AccountRef) -> Option<String> {
         match self.credentials.get(account).await {
@@ -950,6 +984,7 @@ pub(crate) mod tests {
                 | UiEvent::ModelsListed(_)
                 | UiEvent::SignInStarted(_)
                 | UiEvent::SignedIn(_)
+                | UiEvent::AnthropicSignedIn(_)
                 | UiEvent::SessionsListed(_)
                 | UiEvent::UndoDiff { .. }
                 | UiEvent::SessionsFound { .. }
@@ -1769,6 +1804,25 @@ pub(crate) mod tests {
         assert_eq!(info.account, AccountRef::new(ANTHROPIC, SETUP_LABEL));
         assert_eq!(info.hint.as_deref(), Some("abcd"));
         assert_eq!(anthropic.start_account().await, Some(AccountRef::new(ANTHROPIC, SETUP_LABEL)));
+    }
+
+    #[tokio::test]
+    async fn an_anthropic_sign_in_is_stored_under_its_own_label_and_becomes_the_start_account() {
+        let models = replaying(&Replay::new());
+        let signed_in = Credential::BearerToken {
+            token: Secret::new("sk-ant-oat-signed-in-0000"),
+            expires_at: Some(nixxa_contracts::Timestamp(u64::MAX)),
+            refresh: Some(Secret::new("sk-ant-ort-refresh-0000")),
+        };
+        let info = models.save_anthropic_sign_in(signed_in).await.expect("saved");
+        assert_eq!(info.account, AccountRef::new(ANTHROPIC, "claude"));
+        assert_eq!(info.method, nixxa_contracts::AuthMethod::SignIn);
+        assert_eq!(models.start_account().await, Some(AccountRef::new(ANTHROPIC, "claude")));
+
+        let info =
+            models.save_anthropic_sign_in(Credential::ApiKey(Secret::new("sk-ant-api-key-0000"))).await.expect("saved");
+        assert_eq!(info.account, AccountRef::new(ANTHROPIC, "console"));
+        assert_eq!(models.start_account().await, Some(AccountRef::new(ANTHROPIC, "console")));
     }
 
     #[tokio::test]

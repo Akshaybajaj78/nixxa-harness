@@ -31,6 +31,8 @@ knowledge MCP client and CodeGraph; D, Context7.
 - PR D, Context7 (in review): asked only a library's name, id, topic and language, and its key an
   account's (D-135).
 
+**After Stage 10:** Anthropic sign-in (a Claude subscription or a Console-created API key) was added at the user's request, superseding D-091 (D-136).
+
 **Stage 9 — Accounts, providers and local-model profiles: done (PR #40 merged).** Four PRs, each
 merged before the next: A, the accounts core (many accounts per provider, the encrypted-file fallback,
 renewing and revoking tokens); B, the providers (Gemini first, then OpenAI, Mistral, Groq and any

@@ -955,6 +955,11 @@ impl KeychainCredentials {
         if let Credential::BearerToken { token, .. } = &held.credential {
             tokens.push((token, TokenKind::Access));
         }
+        // An API key the user made (or a local server, or a cloud profile) is nothing Nixxa
+        // issued: an issuer that exists for the provider has nothing to revoke for it.
+        if tokens.is_empty() {
+            return Revocation::NotApplicable;
+        }
         let mut failed = Vec::new();
         for (token, kind) in tokens {
             if let Err(why) = issuer.revoke(token, kind).await {
